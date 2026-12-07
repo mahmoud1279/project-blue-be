@@ -26,15 +26,39 @@ export const pool = databaseUrl ? createPostgresPool(databaseUrl) : mysql.create
   ssl: process.env.DB_SSL === 'true' ? { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true } : undefined
 });
 
-export async function query(sql, params = []) {
+async function runQuery(connection, sql, params = []) {
   if (databaseUrl) {
     let index = 0;
     const statement = sql.replace(/\?/g, () => `$${++index}`);
-    const { command, rows, rowCount } = await pool.query(statement, params);
+    const { command, rows, rowCount } = await connection.query(statement, params);
     return command === 'SELECT' ? rows : { affectedRows: rowCount };
   }
-  const [rows] = await pool.execute(sql, params);
+  const [rows] = await connection.execute(sql, params);
   return rows;
+}
+
+export const query = (sql, params) => runQuery(pool, sql, params);
+
+export async function transaction(work) {
+  const connection = await (databaseUrl ? pool.connect() : pool.getConnection());
+  let rollbackFailure;
+  try {
+    await connection.query('BEGIN');
+    const result = await work((sql, params) => runQuery(connection, sql, params));
+    await connection.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await connection.query('ROLLBACK');
+    } catch (rollbackError) {
+      rollbackFailure = rollbackError;
+    }
+    throw error;
+  } finally {
+    if (databaseUrl) connection.release(rollbackFailure);
+    else if (rollbackFailure) connection.destroy();
+    else connection.release();
+  }
 }
 
 export function isDuplicateEntry(error) {

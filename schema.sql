@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS employees (
   CONSTRAINT fk_employee_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS password_change_requests (
+  employee_id INT UNSIGNED PRIMARY KEY,
+  status VARCHAR(8) NOT NULL CHECK (status IN ('pending', 'approved', 'used')),
+  requested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS tickets (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   ticket_number VARCHAR(30) NOT NULL UNIQUE,
