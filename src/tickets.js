@@ -82,10 +82,7 @@ function actionsFor(ticket, user, transfer) {
     if (status === 'Assigned' && !hasAssignee && canTake) actions.push('claim');
     if (ticket.assigned_to === user.id) {
       if (status === 'Assigned') actions.push('start');
-      if (status === 'In Progress') {
-        actions.push('resolve');
-        if (!transfer) actions.push('handoff');
-      }
+      if (status === 'In Progress') actions.push('resolve');
       if (transfer) actions.push('respond_transfer');
     } else if (canTake && canTransfer(ticket) && !transfer) {
       actions.push('request_transfer');
@@ -144,7 +141,7 @@ router.get('/tickets/:id', requireAuth, handle(async ({ params, user }) => {
   `, [id]);
   const transfer = pendingTransfer(ticket, events.findLast(event => transferBoundaryKinds.includes(event.kind)));
   const actions = actionsFor(ticket, user, transfer);
-  const teammates = actions.includes('assign') || actions.includes('handoff')
+  const teammates = actions.includes('assign')
     ? await query(`
         SELECT id, full_name FROM employees
         WHERE department_id=? AND role='employee' AND is_active=TRUE AND id NOT IN (?, ?)
@@ -264,22 +261,19 @@ async function requireActiveEmployee(run, id, department, message) {
   if (!employee) throw new RequestError(400, message);
 }
 
-async function assignTo(req, action, kind) {
+router.patch('/tickets/:id/assign', requireAuth, allow('super_admin'), handle(req => {
   const assignee = validId(req.body.employee_id, 'Select an employee.');
   if (assignee === req.user.id) throw new RequestError(400, 'Select another employee.');
 
   return changeTicket(req, async (run, ticket, actions) => {
-    requireAction(actions, action, 'This ticket can no longer be assigned from its current state.');
+    requireAction(actions, 'assign', 'This ticket can no longer be assigned from its current state.');
     requireDifferentCreator(ticket, assignee);
     await requireActiveEmployee(run, assignee, ticket.department_id, 'Select an active employee in this department.');
 
-    await saveChange(run, ticket, req.user, kind, 'Assigned', assignee);
-    return { message: kind === 'assigned' ? 'Ticket assigned.' : 'Ticket handed off.' };
+    await saveChange(run, ticket, req.user, 'assigned', 'Assigned', assignee);
+    return { message: 'Ticket assigned.' };
   });
-}
-
-router.patch('/tickets/:id/assign', requireAuth, allow('super_admin'), handle(req => assignTo(req, 'assign', 'assigned')));
-router.patch('/tickets/:id/handoff', requireAuth, employees, handle(req => assignTo(req, 'handoff', 'handed_off')));
+}));
 
 router.post('/tickets/:id/transfer-requests', requireAuth, employees, handle(req => changeTicket(req, async (run, ticket, actions) => {
   requireDifferentCreator(ticket, req.user.id);
