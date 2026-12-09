@@ -67,6 +67,22 @@ CREATE TABLE IF NOT EXISTS tickets (
   CONSTRAINT fk_ticket_assignee FOREIGN KEY (assigned_to) REFERENCES employees(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS ticket_events (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  ticket_id INT UNSIGNED NOT NULL,
+  kind VARCHAR(20) NOT NULL,
+  actor_id INT UNSIGNED NULL,
+  assignee_id INT UNSIGNED NULL,
+  status_name VARCHAR(40) NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  read_at TIMESTAMP NULL DEFAULT NULL,
+  INDEX ticket_event_history (ticket_id, id),
+  INDEX ticket_event_inbox (assignee_id, id),
+  FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+  FOREIGN KEY (actor_id) REFERENCES employees(id) ON DELETE SET NULL,
+  FOREIGN KEY (assignee_id) REFERENCES employees(id) ON DELETE SET NULL
+);
+
 CREATE TABLE IF NOT EXISTS ticket_comments (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   ticket_id INT UNSIGNED NOT NULL,
