@@ -2,10 +2,11 @@ import express from 'express';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import 'dotenv/config';
-import { isDuplicateEntry, query } from './db.js';
+import { isDuplicateEntry, pool, query } from './db.js';
 import { allow, requireAuth, signUser } from './auth.js';
 import passwords from './passwords.js';
 import tickets from './tickets.js';
+import { ensureTicketEvents } from './ticket-events.js';
 
 const app = express(); app.use(cors({ origin: process.env.CLIENT_URL || 'http://localhost:5173' })); app.use(express.json());
 const safeUser = (u) => ({ id:u.id, full_name:u.full_name, email:u.email, role:u.role, department_id:u.department_id, department_name:u.department_name, is_active:u.is_active });
@@ -13,7 +14,7 @@ const safeUser = (u) => ({ id:u.id, full_name:u.full_name, email:u.email, role:u
 app.use('/api/account', passwords);
 app.use('/api', tickets);
 
-app.get('/api/health', (_, res) => res.json({ ok:true }));
+app.get('/api/health', (_, res) => res.json({ ok:true, ticketHistory:true }));
 app.post('/api/auth/login', async (req,res) => { try {
   const [user] = await query('SELECT e.*, d.name department_name FROM employees e LEFT JOIN departments d ON d.id=e.department_id WHERE LOWER(e.email)=LOWER(?) AND e.is_active=TRUE',[req.body.email]);
   if (!user || !(await bcrypt.compare(req.body.password || '', user.password_hash))) return res.status(401).json({message:'Invalid email or password.'});
@@ -31,4 +32,12 @@ app.post('/api/options/types', requireAuth, allow('super_admin'), async (req,res
 app.patch('/api/employees/:id', requireAuth, allow('super_admin','department_head'), async (req,res) => { const [old]=await query('SELECT * FROM employees WHERE id=?',[req.params.id]); if(!old || (req.user.role==='department_head'&&old.department_id!==req.user.department_id)) return res.status(404).json({message:'Employee not found.'}); if(req.user.role==='department_head' && old.role!=='employee') return res.status(403).json({message:'Department heads can manage employees only.'}); const fields=[]; const vals=[]; if(req.body.full_name){fields.push('full_name=?');vals.push(req.body.full_name)} if(req.body.is_active!==undefined){fields.push('is_active=?');vals.push(req.body.is_active)} if(req.body.password!==undefined)return res.status(403).json({message:'Password changes must be completed by the account owner.'}); if(fields.length){vals.push(req.params.id);await query(`UPDATE employees SET ${fields.join(',')} WHERE id=?`,vals)} res.json({message:'Employee updated.'}); });
 app.get('/api/dashboard', requireAuth, async (req,res) => { const w=req.user.role==='super_admin'?'':' WHERE department_id=?'; const p=req.user.role==='super_admin'?[]:[req.user.department_id]; const [tickets]=await query(`SELECT COUNT(*) count FROM tickets${w}`,p); const [pending]=await query(`SELECT COUNT(*) count FROM tickets WHERE status_id=(SELECT id FROM statuses WHERE name='Pending')${req.user.role==='super_admin'?'':' AND department_id=?'}`,p); const [employees]=await query(`SELECT COUNT(*) count FROM employees WHERE role<>'super_admin'${req.user.role==='super_admin'?'':' AND department_id=?'}`,p); res.json({tickets:Number(tickets.count),pending:Number(pending.count),employees:Number(employees.count)}); });
 
-const port=process.env.PORT||4000; app.listen(port,()=>console.log(`API running on http://localhost:${port}`));
+const port = process.env.PORT || 4000;
+try {
+  await ensureTicketEvents();
+  app.listen(port, () => console.log(`API running on http://localhost:${port}`));
+} catch (error) {
+  console.error('Could not prepare the ticket history database table:', error.code || error.message);
+  await pool.end();
+  process.exitCode = 1;
+}
