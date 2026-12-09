@@ -3,7 +3,6 @@ import { allow, requireAuth } from './auth.js';
 import { query, transaction } from './db.js';
 
 const router = Router();
-const managers = allow('department_head', 'super_admin');
 const employees = allow('employee');
 const notificationKinds = "('assigned', 'claimed', 'handed_off', 'transfer_requested', 'transfer_accepted', 'transfer_declined')";
 const transferBoundaryKinds = [
@@ -79,7 +78,8 @@ function actionsFor(ticket, user, transfer) {
 
   if (user.role === 'employee') {
     if (ticket.department_id !== user.department_id) return actions;
-    if (status === 'Assigned' && !hasAssignee) actions.push('claim');
+    const canTake = ticket.created_by !== user.id;
+    if (status === 'Assigned' && !hasAssignee && canTake) actions.push('claim');
     if (ticket.assigned_to === user.id) {
       if (status === 'Assigned') actions.push('start');
       if (status === 'In Progress') {
@@ -87,14 +87,16 @@ function actionsFor(ticket, user, transfer) {
         if (!transfer) actions.push('handoff');
       }
       if (transfer) actions.push('respond_transfer');
-    } else if (canTransfer(ticket) && !transfer) {
+    } else if (canTake && canTransfer(ticket) && !transfer) {
       actions.push('request_transfer');
     }
     return actions;
   }
 
   if (status === 'Pending') actions.push('approve');
-  if (!hasAssignee && ['Pending', 'Assigned', 'In Progress'].includes(status)) actions.push('assign');
+  if (user.role === 'super_admin' && !hasAssignee && ['Pending', 'Assigned', 'In Progress'].includes(status)) {
+    actions.push('assign');
+  }
   if (status === 'In Progress') actions.push('resolve');
   if (['Pending', 'Assigned', 'In Progress'].includes(status)) actions.push('reject');
   if (['Resolved', 'Rejected'].includes(status)) actions.push('reopen');
@@ -145,9 +147,9 @@ router.get('/tickets/:id', requireAuth, handle(async ({ params, user }) => {
   const teammates = actions.includes('assign') || actions.includes('handoff')
     ? await query(`
         SELECT id, full_name FROM employees
-        WHERE department_id=? AND role='employee' AND is_active=TRUE AND id<>?
+        WHERE department_id=? AND role='employee' AND is_active=TRUE AND id NOT IN (?, ?)
         ORDER BY full_name, id
-      `, [ticket.department_id, user.id])
+      `, [ticket.department_id, user.id, ticket.created_by])
     : [];
 
   const initial = initialHistory(ticket);
@@ -185,6 +187,12 @@ function changeTicket(req, update) {
 
 function requireAction(actions, action, message) {
   if (!actions.includes(action)) throw new RequestError(409, message);
+}
+
+function requireDifferentCreator(ticket, employeeId) {
+  if (ticket.created_by === employeeId) {
+    throw new RequestError(403, 'The employee who created this ticket cannot take it.');
+  }
 }
 
 async function saveEvent(run, ticket, actor, kind, status, assignee) {
@@ -235,12 +243,14 @@ router.patch('/tickets/:id/status', requireAuth, handle(req => changeTicket(req,
 
   const [action, kind] = transition;
   requireAction(actions, action, 'This status change is unavailable. Check the current ticket status and assignee.');
-  const assignee = ['Pending', 'Rejected'].includes(status) ? null : ticket.assigned_to;
+  const assignee = ['approve', 'reopen', 'reject'].includes(action) ? null : ticket.assigned_to;
   await saveChange(run, ticket, req.user, kind, status, assignee);
+  if (action === 'approve') return { message: 'Ticket accepted and ready for the department to take.' };
   return { message: `Ticket ${kind}.` };
 })));
 
 router.patch('/tickets/:id/claim', requireAuth, employees, handle(req => changeTicket(req, async (run, ticket, actions) => {
+  requireDifferentCreator(ticket, req.user.id);
   requireAction(actions, 'claim', 'This ticket is no longer available to take.');
   await saveChange(run, ticket, req.user, 'claimed', 'Assigned', req.user.id);
   return { message: 'Ticket assigned to you.' };
@@ -260,6 +270,7 @@ async function assignTo(req, action, kind) {
 
   return changeTicket(req, async (run, ticket, actions) => {
     requireAction(actions, action, 'This ticket can no longer be assigned from its current state.');
+    requireDifferentCreator(ticket, assignee);
     await requireActiveEmployee(run, assignee, ticket.department_id, 'Select an active employee in this department.');
 
     await saveChange(run, ticket, req.user, kind, 'Assigned', assignee);
@@ -267,10 +278,11 @@ async function assignTo(req, action, kind) {
   });
 }
 
-router.patch('/tickets/:id/assign', requireAuth, managers, handle(req => assignTo(req, 'assign', 'assigned')));
+router.patch('/tickets/:id/assign', requireAuth, allow('super_admin'), handle(req => assignTo(req, 'assign', 'assigned')));
 router.patch('/tickets/:id/handoff', requireAuth, employees, handle(req => assignTo(req, 'handoff', 'handed_off')));
 
 router.post('/tickets/:id/transfer-requests', requireAuth, employees, handle(req => changeTicket(req, async (run, ticket, actions) => {
+  requireDifferentCreator(ticket, req.user.id);
   requireAction(actions, 'request_transfer', 'This ticket is unavailable for a new takeover request.');
   if (ticket.assigned_to !== validId(req.body.assignee_id)) {
     throw new RequestError(409, 'The assignee changed. Check the ticket before requesting a takeover.');
@@ -292,6 +304,9 @@ router.patch('/tickets/:id/transfer-requests/:requestId', requireAuth, employees
     if (decision === 'decline') {
       await saveEvent(run, ticket, req.user, 'transfer_declined', ticket.status_name, transfer.actor_id);
       return { message: 'Takeover request declined.' };
+    }
+    if (ticket.created_by === transfer.actor_id) {
+      throw new RequestError(409, 'The requester created this ticket. You can decline the request.');
     }
     await requireActiveEmployee(run, transfer.actor_id, ticket.department_id, 'The requester is no longer eligible to take this ticket. You can decline the request.');
     await saveChange(run, ticket, req.user, 'transfer_accepted', 'Assigned', transfer.actor_id);
